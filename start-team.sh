@@ -72,24 +72,31 @@ restart_all() {
   for gw in "${GATEWAYS[@]}"; do
     restart_service "$gw" "$LAUNCH_AGENTS/$gw.plist"
   done
-  log "等待进程稳定 (15s)..."
-  sleep 15
-  verify_all
+  log "等待进程稳定 (20s)..."
+  sleep 20
+  verify_all || true
 }
 
-# 验证所有服务端口监听
+# 验证服务：以 /api/health 真实响应为准，而不是进程名或日志残留端口
 verify_all() {
   echo ""
-  log "=== 服务状态 ==="
+  log "=== 服务状态（/api/health 实测） ==="
+  local failed=0
   for bot in "${BOTS[@]}"; do
-    local port
-    port=$(grep "listening" "$HERMES_HOME/profiles/$bot/logs/serve.error.log" 2>/dev/null | tail -1 | grep -oE "[0-9]{4,5}$")
-    if is_running "$bot" || is_managed_by_dashboard "$bot"; then
-      echo "  $bot ✅ 端口 ${port:-?}"
+    local port health
+    port=$(grep "HERMES_BACKEND_READY" "$HERMES_HOME/profiles/$bot/logs/serve.log" 2>/dev/null | tail -1 | grep -oE "[0-9]+$")
+    health=""
+    if [ -n "$port" ]; then
+      health=$(curl -s --max-time 5 "http://127.0.0.1:$port/api/health" 2>/dev/null | grep -o '"ok":true')
+    fi
+    if [ -n "$health" ]; then
+      echo "  $bot ✅ 端口 $port"
     else
-      echo "  $bot ❌ 未运行"
+      echo "  $bot ❌ 未响应（端口 ${port:-未知}）"
+      failed=$((failed + 1))
     fi
   done
+  return "$failed"
 }
 
 start() {
@@ -133,10 +140,7 @@ stop() {
 }
 
 status() {
-  log "=== 机器人服务状态 ==="
-  for bot in "${BOTS[@]}"; do
-    is_running "$bot" && echo "  $bot ✅" || echo "  $bot ❌ 未运行"
-  done
+  verify_all || true
   log "=== Gateway ==="
   hermes gateway status 2>&1 | head -2
 }

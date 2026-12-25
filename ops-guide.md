@@ -81,14 +81,89 @@ done
 # 2. 重启 gateway
 launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway-orchestrator" > /dev/null 2>&1 || true
 
-# 3. 验证监听端口
+# 3. 验证（以 /api/health 为准，不要只看日志残留端口）
 for bot in orchestrator pm architect designer frontend backend qa; do
-  port=$(grep "listening" ~/.hermes/profiles/$bot/logs/serve.error.log | tail -1 | grep -oE "[0-9]{4,5}$")
-  echo "$bot: 端口 $port"
+  port=$(grep "HERMES_BACKEND_READY" ~/.hermes/profiles/$bot/logs/serve.log | tail -1 | grep -oE "[0-9]+$")
+  code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "http://127.0.0.1:$port/api/health")
+  echo "$bot: 端口 $port health $code"
 done
 ```
 
 > **注意**：`launchctl kickstart -k` 在进程异常时可能挂起。更稳妥的做法是先 `bootout` 卸载、再 `load` 重新加载（KeepAlive 会自动拉起）。
+>
+> **端口判断**：日志里的 `serve.error.log listening ...` 可能是上一轮残留，`serve.log` 的 `HERMES_BACKEND_READY` 才是本轮；最终以 `/api/health` 返回 `{"ok":true}` 为准。
+
+### 3.4 代码目录禁止放在慢速卷上（2026-12-25 事故）
+
+**症状**：桌面端所有会话报 `WebSocket stalled: liveness probe failed (request timed out after 5s: gateway.ping)`，机器人全部无响应；服务进程存在但长时间不监听端口。
+
+**根因**：hermes 代码目录（`~/.hermes/hermes-agent` 软链）指向 `/Volumes/hermes-state`，而它是位于 **exFAT 外置盘上的 sparsebundle 磁盘映像**。exFAT + sparsebundle 的**目录遍历性能极差**，hermes 启动时递归扫描目录直接卡死（实测 `ls hermes_cli` 都要 0.84s，全树遍历 180s 跑不完）。
+
+**修复**：把代码目录整体搬到内置盘。
+
+```bash
+# 1. 停服务
+~/projects/star-river-dev-team/start-team.sh stop
+
+# 2. 复制到内置盘（顺序读很快，只有目录遍历慢）
+ditto /Volumes/hermes-state/hermes-agent/ ~/hermes-agent-internal/
+
+# 3. 切换软链
+rm -f ~/.hermes/hermes-agent
+ln -s ~/hermes-agent-internal ~/.hermes/hermes-agent
+
+# 4. 把 7 个 plist 的 ProgramArguments / PYTHONPATH / VIRTUAL_ENV / WorkingDirectory
+#    改成内置盘路径（见 3.5）
+```
+
+**验收**：`ls ~/.hermes/hermes-agent/hermes_cli` 应在 0.05s 内返回；进程启动到 `HERMES_BACKEND_READY` 应在 20s 内。
+
+### 3.5 启动时禁止联网装插件（2026-12-25 事故）
+
+**症状**：进程启动后 CPU 0%、长时间不监听端口（实测耗时 20 分钟）。
+
+**根因**：`hermes_cli.default_plugins` 的启动前置检查会**联网下载/安装默认插件**，网络慢或被墙时无限阻塞在 `_ssl__SSLSocket_read`。
+
+**修复**：所有 profile 配置里关闭惰性安装。
+
+```yaml
+security:
+  allow_lazy_installs: false
+```
+
+**验收**：重启后进程从启动到 `HERMES_BACKEND_READY` 应 ≤ 20s（实测 13s）。
+
+### 3.6 launchd plist 关键字段（排障必备）
+
+`~/.hermes/hermes-agent` 是软链时，plist 必须显式指定真实路径，否则模块找不到：
+
+```xml
+<key>ProgramArguments</key>
+<array>
+  <string>/Users/<你>/hermes-agent-internal/venv/bin/python</string>
+  <string>-m</string><string>hermes_cli.stderr_timestamp</string>
+  <string>--error-log</string><string>.../logs/serve.error.log</string>
+  <string>--</string>
+  <string>/Users/<你>/hermes-agent-internal/venv/bin/python</string>
+  <string>-m</string><string>hermes_cli.main</string>
+  <string>--profile</string><string>pm</string>
+  <string>serve</string><string>--host</string><string>127.0.0.1</string>
+  <string>--port</string><string>0</string>
+  <string>--isolated</string>
+</array>
+<key>WorkingDirectory</key><string>/Users/<你>/hermes-agent-internal</string>
+<key>EnvironmentVariables</key>
+<dict>
+  <key>PYTHONPATH</key><string>/Users/<你>/hermes-agent-internal</string>
+  <key>VIRTUAL_ENV</key><string>/Users/<你>/hermes-agent-internal/venv</string>
+  <key>HERMES_HOME</key><string>/Users/<你>/.hermes/profiles/pm</string>
+</dict>
+<key>StandardInPath</key><string>/dev/null</string>
+```
+
+- `--isolated`：绕开机器的 dashboard 复用，避免所有 profile 卡在等待一个不响应的 dashboard
+- `PYTHONPATH`：软链场景下必须显式给，否则报 `No module named 'hermes_cli'`
+- `StandardInPath=/dev/null`：避免包装器阻塞在读 stdin
 
 ---
 
